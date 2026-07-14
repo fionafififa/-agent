@@ -1,0 +1,21 @@
+# Local environment variables
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Installed dependencies
+node_modules/
+
+# Generated build and test output
+dist/
+coverage/
+.vite/
+
+# Logs and local editor files
+*.log
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
