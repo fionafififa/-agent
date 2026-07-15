@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Archive, CalendarClock, CheckCircle2, Circle, Clock3, ListTodo, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { Archive, CalendarClock, CheckCircle2, Circle, Clock3, ListTodo, Pencil, Plus, Search, Sparkles, Trash2 } from "lucide-react";
 import { taskApi } from "../api/client.js";
 import { EmptyState, LoadingLine, Notice } from "../components/Feedback.jsx";
 import { shortDate } from "../components/format.js";
@@ -165,7 +165,7 @@ export default function TasksPage() {
     <section className="page-grid tasks-page">
       <div className="panel wide-panel">
         <div className="section-heading">
-          <div><span className="eyebrow">Tasks</span><h2>待办任务</h2></div>
+          <div><span className="eyebrow">Tasks</span><h2>我的学习任务</h2><p className="heading-note">计划在这里落地，一次只关注下一件事。</p></div>
           <div className="task-filters">
             <Search size={16} />
             <select value={filters.courseId} onChange={(e) => applyFilter("courseId", e.target.value)} aria-label="按课程筛选">
@@ -205,6 +205,7 @@ export default function TasksPage() {
                 <div className="task-title-line">
                   <h3>{task.title}</h3>
                   <span className="course-badge">{courseName(task)}</span>
+                  {task.plan_id && <span className="ai-task-badge"><Sparkles size={11} />计划任务</span>}
                   <span className={`priority-badge ${task.priority}`}>{priorityLabels[task.priority] || task.priority}</span>
                   <span className={`status-badge ${task.status}`}>{statusLabels[task.status] || task.status}</span>
                 </div>

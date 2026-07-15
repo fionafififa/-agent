@@ -153,6 +153,11 @@ class ChatService:
             if message.citations:
                 try:
                     citations = json.loads(message.citations)
+                    if isinstance(citations, list):
+                        previous_pages = [item.get("page_number") for item in citations]
+                        citations = await self._hydrate_page_numbers(citations)
+                        if previous_pages != [item.get("page_number") for item in citations]:
+                            message.citations = json.dumps(citations, ensure_ascii=False)
                 except (json.JSONDecodeError, TypeError):
                     citations = None
             items.append({
@@ -188,12 +193,90 @@ class ChatService:
             try:
                 chunks = await self._retrieve_vector_chunks(course_id, question)
                 if chunks:
-                    return chunks
+                    return await self._hydrate_page_numbers(chunks)
             except Exception:
                 # Learners should still be able to ask after upload even if
                 # embedding/vector storage is unavailable. Fall through to SQLite.
                 pass
-        return await self._retrieve_sqlite_chunks(course_id, question)
+        chunks = await self._retrieve_sqlite_chunks(course_id, question)
+        return await self._hydrate_page_numbers(chunks)
+
+    async def _hydrate_page_numbers(self, chunks: List[dict]) -> List[dict]:
+        """Fill page numbers missing from legacy chunks and vector metadata.
+
+        Older uploads were split from one large text string, so their chunks
+        have no page_number. Locate those chunks in the source PDF once and
+        persist the result. The database then also corrects stale Chroma
+        metadata without requiring users to upload the material again.
+        """
+        if not chunks:
+            return chunks
+
+        material_ids = {int(chunk["material_id"]) for chunk in chunks}
+        result = await self.db.execute(
+            select(MaterialChunk, Material)
+            .join(Material, Material.id == MaterialChunk.material_id)
+            .where(MaterialChunk.material_id.in_(material_ids))
+            .order_by(MaterialChunk.material_id, MaterialChunk.chunk_index)
+        )
+        rows = result.all()
+        stored = {
+            (material_chunk.material_id, material_chunk.chunk_index): material_chunk
+            for material_chunk, _ in rows
+        }
+
+        # Prefer the authoritative database value over potentially stale
+        # vector-store metadata.
+        for chunk in chunks:
+            saved = stored.get((int(chunk["material_id"]), int(chunk["chunk_index"])))
+            if saved and saved.page_number:
+                chunk["page_number"] = saved.page_number
+
+        missing_material_ids = {
+            int(chunk["material_id"])
+            for chunk in chunks
+            if not chunk.get("page_number")
+        }
+        if not missing_material_ids:
+            return chunks
+
+        from app.utils.file_parser import FileParser
+
+        materials = {material.id: material for _, material in rows}
+        for material_id in missing_material_ids:
+            material = materials.get(material_id)
+            if not material or not material.file_path or material.file_format != "pdf":
+                continue
+            try:
+                pages = FileParser.parse_pages(material.file_path, material.file_format)
+            except Exception:
+                continue
+
+            normalized_pages = [
+                (page_number, self._normalize_for_page_match(text))
+                for page_number, text in pages
+            ]
+            for saved, _ in rows:
+                if saved.material_id != material_id or saved.page_number:
+                    continue
+                needle = self._normalize_for_page_match(saved.chunk_text or "")[:120]
+                if len(needle) < 12:
+                    continue
+                for page_number, page_text in normalized_pages:
+                    if needle in page_text:
+                        saved.page_number = page_number
+                        break
+
+        await self.db.flush()
+        for chunk in chunks:
+            saved = stored.get((int(chunk["material_id"]), int(chunk["chunk_index"])))
+            if saved and saved.page_number:
+                chunk["page_number"] = saved.page_number
+        return chunks
+
+    @staticmethod
+    def _normalize_for_page_match(text: str) -> str:
+        return re.sub(r"\s+", "", text or "").lower()
 
     async def _retrieve_vector_chunks(self, course_id: int, question: str) -> List[dict]:
         query_vec = await get_embedding_client().embed_query(question)
@@ -326,6 +409,9 @@ class ChatService:
                 "chunk_index": chunk["chunk_index"],
                 "text": chunk["text"][:300],
                 "page_number": chunk.get("page_number"),
+                # Preserve the number used by the model's inline [来源N]
+                # marker. Filtering unused chunks changes list positions.
+                "source_number": index,
                 "citation_id": f"m{chunk['material_id']}-c{chunk['chunk_index']}",
                 "preview_url": f"/api/v1/materials/{chunk['material_id']}/preview",
             }

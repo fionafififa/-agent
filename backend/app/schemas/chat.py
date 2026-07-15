@@ -16,6 +16,7 @@ class Citation(BaseModel):
     chunk_index: int
     text: str
     page_number: Optional[int] = None
+    source_number: Optional[int] = None
     citation_id: Optional[str] = None
     preview_url: Optional[str] = None
 

@@ -1,7 +1,8 @@
 """Study plan generation and CRUD business logic."""
 
 from datetime import date, datetime, timedelta, timezone
-from math import ceil
+import json
+import re
 from typing import List, Tuple
 
 from sqlalchemy import func, select
@@ -14,7 +15,8 @@ from app.models.plan_phase import PlanPhase
 from app.models.study_plan import StudyPlan
 from app.models.task import Task
 from app.schemas.plan import PhaseUpdate, PlanCreate
-from app.utils.exceptions import ForbiddenException, NotFoundException
+from app.utils.exceptions import AppException, ForbiddenException, NotFoundException
+from app.utils.llm_client import get_llm_client
 
 
 class PlanService:
@@ -24,13 +26,16 @@ class PlanService:
         self.db = db
 
     async def create(self, user_id: int, course_id: int, req: PlanCreate) -> dict:
-        """Create a deterministic MVP study plan with phases and phase tasks."""
+        """Create a goal-aware study plan and executable tasks with the LLM."""
         course = await self._ensure_course_owner(user_id, course_id)
         now = self._now()
-        deadline = self._parse_deadline(req.deadline)
         today = date.today()
-        days = max((deadline - today).days + 1, 1)
-        phase_count = self._phase_count(days)
+        material_titles = await self._material_titles(course_id)
+        generated = await self._generate_with_llm(course, req, today, material_titles)
+        deadline = self._parse_deadline(generated["deadline"])
+        phase_specs = generated["phases"]
+        task_specs = generated["tasks"]
+        phase_count = len(phase_specs)
 
         plan = StudyPlan(
             user_id=user_id,
@@ -46,17 +51,6 @@ class PlanService:
         self.db.add(plan)
         await self.db.flush()
         await self.db.refresh(plan)
-
-        material_titles = await self._material_titles(course_id)
-        phase_specs = self._generate_phase_specs(
-            course=course,
-            goal=req.goal,
-            today=today,
-            deadline=deadline,
-            daily_hours=req.daily_hours,
-            phase_count=phase_count,
-            material_titles=material_titles,
-        )
 
         phases: List[PlanPhase] = []
         for spec in phase_specs:
@@ -78,17 +72,19 @@ class PlanService:
         for phase in phases:
             await self.db.refresh(phase)
 
-        for phase in phases:
+        for spec in task_specs:
+            phase_index = min(max(int(spec.get("phase_number", 1)) - 1, 0), len(phases) - 1)
+            phase = phases[phase_index]
             task = Task(
                 user_id=user_id,
                 course_id=course_id,
                 plan_id=plan.id,
                 phase_id=phase.id,
-                title=phase.title,
-                description=phase.description,
-                priority="medium" if phase.phase_number < phase_count else "high",
-                due_date=phase.end_date,
-                estimated_minutes=max(int(round(phase.estimated_hours * 60)), 30),
+                title=str(spec["title"])[:256],
+                description=str(spec.get("description") or "") or None,
+                priority=spec.get("priority", req.course_priority),
+                due_date=spec["due_date"],
+                estimated_minutes=max(int(spec.get("estimated_minutes", 30)), 15),
                 status="todo",
                 is_ai_generated=1,
                 created_at=now,
@@ -97,7 +93,10 @@ class PlanService:
             self.db.add(task)
 
         await self.db.flush()
-        return await self.get_detail(user_id, course_id, plan.id)
+        detail = await self.get_detail(user_id, course_id, plan.id)
+        detail["deadline_was_defaulted"] = generated.get("deadline_source") == "default"
+        detail["generation_note"] = generated.get("note", "")
+        return detail
 
     async def list_plans(
         self, user_id: int, course_id: int, page: int, page_size: int
@@ -247,61 +246,132 @@ class PlanService:
         result = await self.db.execute(select(func.count(model.id)).where(*conditions))
         return result.scalar() or 0
 
-    def _generate_phase_specs(
-        self,
-        course: Course,
-        goal: str,
-        today: date,
-        deadline: date,
-        daily_hours: float,
-        phase_count: int,
-        material_titles: List[str],
-    ) -> List[dict]:
-        total_days = max((deadline - today).days + 1, 1)
-        days_per_phase = max(ceil(total_days / phase_count), 1)
-        material_hint = "、".join(material_titles[:3]) if material_titles else "课程资料、课堂讲义和练习题"
-        templates = [
-            ("资料整理与目标拆解", "梳理{materials}，明确本轮学习目标、重点范围和已有薄弱点。"),
-            ("重点理解与知识建构", "围绕目标“{goal}”复习核心概念，结合资料片段建立知识框架。"),
-            ("练习巩固与错题回看", "安排题目练习、错题复盘和关键步骤总结，确认高频问题已经掌握。"),
-            ("输出检查与考前收尾", "用自测、提问和摘要输出检查掌握情况，整理最后需要回看的资料。"),
-        ]
+    async def _generate_with_llm(
+        self, course: Course, req: PlanCreate, today: date, material_titles: List[str]
+    ) -> dict:
+        default_deadline = today + timedelta(days=7)
+        requested_deadline = req.deadline or "未单独填写；请先从目标原话识别日期，确实没有则使用默认日期"
+        materials = "、".join(material_titles) if material_titles else "暂无已上传资料"
+        prompt = f"""你是一位学习规划师。请针对一门课程生成真正可执行、与目标内容相关的学习计划。
+今天：{today.isoformat()}
+课程：{course.name}
+课程优先级：{req.course_priority}
+用户原话：{req.goal}
+单独填写的截止日期：{requested_deadline}
+无任何日期时的默认截止日期：{default_deadline.isoformat()}
+表单中的默认每日可用时间：{req.daily_hours} 小时
+可用课程资料：{materials}
 
-        specs = []
-        for index in range(phase_count):
-            start = today + timedelta(days=index * days_per_phase)
-            end = min(deadline, start + timedelta(days=days_per_phase - 1))
-            label, description_template = templates[min(index, len(templates) - 1)]
-            estimated_hours = round(max(((end - start).days + 1) * daily_hours, daily_hours), 1)
-            specs.append({
-                "phase_number": index + 1,
-                "title": f"第 {index + 1} 阶段：{label}",
-                "description": description_template.format(
-                    materials=material_hint,
-                    goal=goal,
-                    course=course.name,
-                ),
-                "start_date": start.isoformat(),
-                "end_date": end.isoformat(),
-                "estimated_hours": estimated_hours,
-            })
-        return specs
+只规划“{course.name}”这一门课程。先从用户原话中提取专门针对这门课程的目标、日期和每日时长；例如“每天学习30分钟操作系统”对操作系统应使用每天30分钟，并覆盖表单默认时间。其他课程的要求只能用于理解整体节奏，不能生成到本课程任务里。理解绝对或相对日期（如“月底”“两周内”“下周五”）；单独填写日期优先。不要机械套用固定三阶段，按目标和时间跨度生成 2-5 个阶段、3-12 个具体任务。高优先级课程应更早安排、更高频，任务标题必须写清要学的内容或产出，不能只写“阶段一”。日期必须在今天至截止日内。
+只返回 JSON，不要 Markdown：
+{{"deadline":"YYYY-MM-DD","deadline_source":"input|goal|default","note":"一句个性化安排说明","phases":[{{"phase_number":1,"title":"阶段名","description":"本阶段成果","start_date":"YYYY-MM-DD","end_date":"YYYY-MM-DD","estimated_hours":2}}],"tasks":[{{"phase_number":1,"title":"具体任务","description":"完成标准","priority":"low|medium|high|urgent","due_date":"YYYY-MM-DD","estimated_minutes":60}}]}}"""
+        messages = [
+            {"role": "system", "content": "你是学习计划 JSON 生成器，只输出一个严格、完整、可解析的 JSON 对象。所有字符串中的换行必须转义，禁止尾随逗号、注释和 Markdown。"},
+            {"role": "user", "content": prompt},
+        ]
+        last_error = None
+        for attempt in range(2):
+            result = await get_llm_client().chat(
+                messages,
+                temperature=0.25 if attempt == 0 else 0,
+                max_tokens=3500,
+            )
+            content = result.get("content", "")
+            try:
+                data = self._extract_json(content)
+                return self._normalize_generated(data, today, default_deadline, req)
+            except (AppException, TypeError, ValueError, KeyError) as exc:
+                last_error = exc
+                messages.extend([
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": "上面的结果无法解析或字段不完整。请修正后重新输出完整 JSON；不要解释、不要省略任何字段、不要使用 Markdown。"},
+                ])
+        raise NotFoundException(ErrorCode.PLAN_002, f"{course.name}的 AI 计划生成失败，请重试") from last_error
 
     @staticmethod
-    def _phase_count(days: int) -> int:
-        if days <= 3:
-            return 1
-        if days <= 7:
-            return 2
-        if days <= 14:
-            return 3
-        return 4
+    def _extract_json(content: str) -> dict:
+        cleaned = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.IGNORECASE | re.MULTILINE).strip()
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not match:
+            raise NotFoundException(ErrorCode.PLAN_002, "大模型未返回有效计划，请重试")
+        candidate = match.group(0)
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError as exc:
+            # Tolerate the most common model slip: a comma before a closing bracket.
+            repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+            try:
+                return json.loads(repaired)
+            except json.JSONDecodeError:
+                raise NotFoundException(ErrorCode.PLAN_002, "大模型计划格式无效") from exc
+
+    def _normalize_generated(self, data: dict, today: date, default_deadline: date, req: PlanCreate) -> dict:
+        deadline = self._parse_deadline(str(data.get("deadline") or req.deadline or default_deadline.isoformat()))
+        if deadline < today:
+            deadline = default_deadline
+        phases = data.get("phases") if isinstance(data.get("phases"), list) else []
+        tasks = data.get("tasks") if isinstance(data.get("tasks"), list) else []
+        if not phases or not tasks:
+            raise NotFoundException(ErrorCode.PLAN_002, "大模型生成的计划内容不完整，请重试")
+        normalized_phases = []
+        for index, item in enumerate(phases[:5]):
+            start = self._clamp_date(item.get("start_date"), today, deadline)
+            end = self._clamp_date(item.get("end_date"), start, deadline)
+            normalized_phases.append({
+                "phase_number": index + 1,
+                "title": str(item.get("title") or f"阶段 {index + 1}")[:256],
+                "description": str(item.get("description") or "")[:2000],
+                "start_date": start.isoformat(), "end_date": end.isoformat(),
+                "estimated_hours": max(self._safe_float(item.get("estimated_hours"), req.daily_hours), 0.5),
+            })
+        allowed = {"low", "medium", "high", "urgent"}
+        normalized_tasks = []
+        for item in tasks[:12]:
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            normalized_tasks.append({
+                "phase_number": min(max(self._safe_int(item.get("phase_number"), 1), 1), len(normalized_phases)),
+                "title": title, "description": str(item.get("description") or "")[:2000],
+                "priority": item.get("priority") if item.get("priority") in allowed else req.course_priority,
+                "due_date": self._clamp_date(item.get("due_date"), today, deadline).isoformat(),
+                "estimated_minutes": min(max(self._safe_int(item.get("estimated_minutes"), 30), 15), 480),
+            })
+        if not normalized_tasks:
+            raise NotFoundException(ErrorCode.PLAN_002, "大模型没有生成可执行任务，请重试")
+        if req.deadline:
+            source = "input"
+        else:
+            source = "default" if deadline == default_deadline else "goal"
+        return {"deadline": deadline.isoformat(), "deadline_source": source, "note": str(data.get("note") or ""), "phases": normalized_phases, "tasks": normalized_tasks}
+
+    @staticmethod
+    def _clamp_date(value, earliest: date, latest: date) -> date:
+        try:
+            parsed = date.fromisoformat(str(value)[:10])
+        except ValueError:
+            parsed = earliest
+        return min(max(parsed, earliest), latest)
+
+    @staticmethod
+    def _safe_float(value, default: float) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return float(default)
+
+    @staticmethod
+    def _safe_int(value, default: int) -> int:
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
 
     @staticmethod
     def _parse_deadline(value: str) -> date:
         try:
             return date.fromisoformat(value[:10])
-        except ValueError:
+        except (ValueError, TypeError):
             raise NotFoundException(ErrorCode.PLAN_002, "截止日期格式应为 yyyy-mm-dd")
 
     @staticmethod

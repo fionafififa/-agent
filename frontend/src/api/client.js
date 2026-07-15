@@ -39,7 +39,18 @@ async function requestBlob(path) {
   const token = getToken();
   const headers = new Headers();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(`${API_BASE_URL}${path}`, { headers });
+  let response;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      response = await fetch(`${API_BASE_URL}${path}`, { headers });
+      break;
+    } catch (error) {
+      if (attempt === 1) {
+        throw new Error("资料文件加载失败，请确认后端服务正常后重试");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  }
   if (!response.ok) {
     // ... 错误处理
     let message = `请求失败 (${response.status})`;

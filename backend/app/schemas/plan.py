@@ -9,8 +9,9 @@ class PlanCreate(BaseModel):
     """Request body for generating a study plan."""
 
     goal: str = Field(..., min_length=1, max_length=5000)
-    deadline: str = Field(..., min_length=4, max_length=30)
-    daily_hours: float = Field(..., gt=0, le=24)
+    deadline: Optional[str] = Field(None, max_length=30)
+    daily_hours: float = Field(2, gt=0, le=24)
+    course_priority: str = Field("medium", pattern=r"^(low|medium|high|urgent)$")
 
 
 class PhaseUpdate(BaseModel):

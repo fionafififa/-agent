@@ -60,7 +60,7 @@ temp/
 *.swo
 .DS_Store
 Thumbs.db
-desktop.ini
-
+.codex-work
+.tmp
 # Nested repository metadata is never part of a commit
 .git/

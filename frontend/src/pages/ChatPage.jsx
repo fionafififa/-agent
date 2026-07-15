@@ -9,7 +9,14 @@ import MaterialPreview from "../components/MaterialPreview.jsx";
 function uniqueCitations(message) {
   if (message.role !== "assistant" || !Array.isArray(message.citations)) return [];
   const seen = new Set();
-  return message.citations.filter((citation) => {
+  const legacySourceNumbers = [...String(message.content || "").matchAll(/\[来源(\d+)\]/g)]
+    .map((match) => Number(match[1]))
+    .filter((value, index, values) => values.indexOf(value) === index)
+    .sort((a, b) => a - b);
+  return message.citations.map((citation, index) => ({
+    ...citation,
+    source_number: citation.source_number || legacySourceNumbers[index] || index + 1,
+  })).filter((citation) => {
     const key = `${message.id}-${citation.material_id}-${citation.chunk_index}-${citation.page_number || ""}`;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -30,7 +37,10 @@ function renderInlineMarkdown(content, citations = [], onCitation) {
     }
 
     if (match[4]) {
-      const citation = citations[Number(match[4]) - 1];
+      const sourceNumber = Number(match[4]);
+      const citation = citations.find((item) => Number(item.source_number) === sourceNumber)
+        // Compatibility for conversations saved before source_number existed.
+        || citations[sourceNumber - 1];
       nodes.push(<button key={`citation-${match.index}`} className="citation-marker" disabled={!citation} title={citation?.title || "引用来源"} onClick={() => citation && onCitation(citation)}>{match[4]}</button>);
     } else if (match[2]) {
       nodes.push(<strong key={`strong-${match.index}`}>{match[2]}</strong>);
@@ -165,7 +175,7 @@ export default function ChatPage() {
               <article key={message.id} className={`message ${message.role}`}>
                 <div className="message-bubble"><MessageContent message={message} onCitation={setPreviewTarget} /></div>
                 {citations.length > 0 && (
-                  <div className="citation-strip">{citations.map((citation, index) => <button key={`${message.id}-${citation.material_id}-${citation.chunk_index}-${index}`} onClick={() => setPreviewTarget(citation)}><span>{index + 1}</span>{citation.title}{citation.page_number ? ` · 第 ${citation.page_number} 页` : ""}</button>)}</div>
+                  <div className="citation-strip">{citations.map((citation, index) => <button key={`${message.id}-${citation.material_id}-${citation.chunk_index}-${index}`} onClick={() => setPreviewTarget(citation)}><span>{citation.source_number || index + 1}</span>{citation.title}{citation.page_number ? ` · 第 ${citation.page_number} 页` : ""}</button>)}</div>
                 )}
               </article>
             );
